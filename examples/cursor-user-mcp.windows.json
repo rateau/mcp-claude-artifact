@@ -2,8 +2,7 @@
   "mcpServers": {
     "claude-artifact": {
       "type": "stdio",
-      "command": "node",
-      "args": ["${env:USERPROFILE}/.cursor/tools/claude-artifact-mcp/dist/index.js"]
+      "command": "${env:USERPROFILE}\\go\\bin\\mcp-claude-artifact.exe"
     }
   }
 }

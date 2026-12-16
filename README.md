@@ -4,16 +4,21 @@ Stdio MCP server for reading Claude Artifact source files directly in Cursor. Te
 
 ## Prerequisites
 
-- Node.js >= 22
-- A Claude Code OAuth login (`claude auth login`). The server reads `CLAUDE_CODE_OAUTH_TOKEN`, the macOS Keychain item `Claude Code-credentials`, or `~/.claude/.credentials.json`. `ANTHROPIC_API_KEY` is not used.
+- Go 1.22 or later
+- A Claude Code OAuth login (`claude auth login`). The server reads `CLAUDE_CODE_OAUTH_TOKEN`, the macOS Keychain item `Claude Code-credentials`, or `~/.claude/.credentials.json` (`%USERPROFILE%\.claude\.credentials.json` on Windows). `ANTHROPIC_API_KEY` is not used.
 
 ## Install
 
 ```bash
+go install github.com/rateau/mcp-claude-artifact@latest
+```
+
+Or from a checkout:
+
+```bash
 git clone https://github.com/rateau/mcp-claude-artifact.git
 cd mcp-claude-artifact
-npm install
-npm run build
+go build -o mcp-claude-artifact .
 ```
 
 ## Cursor
@@ -24,13 +29,13 @@ Add this to `~/.cursor/mcp.json` or `.cursor/mcp.json`:
 {
   "mcpServers": {
     "claude-artifact": {
-      "type": "stdio",
-      "command": "node",
-      "args": ["/path/to/mcp-claude-artifact/dist/index.js"]
+      "command": "mcp-claude-artifact"
     }
   }
 }
 ```
+
+`go install` places the binary in `$(go env GOPATH)/bin`. That directory must be on `PATH`, or set `command` to the binary's full path. See `examples/cursor-user-mcp.json` and `examples/cursor-user-mcp.windows.json`.
 
 ## Tools
 

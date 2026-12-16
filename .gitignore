@@ -1,4 +1,6 @@
-node_modules/
-dist/
-*.tsbuildinfo
+/mcp-claude-artifact
+/mcp-claude-artifact.exe
+*.exe
+*.test
+*.out
 .DS_Store
