@@ -109,7 +109,7 @@ func TestStdioListsToolsAndReadsDesign(t *testing.T) {
 	if strings.Join(names, ",") != "list_artifact_files,read_artifact_file,read_artifact_sources" {
 		t.Fatal(names)
 	}
-	for _, needle := range []string{"claude.ai/artifact", "claude.ai/code/artifact", "#artboard"} {
+	for _, needle := range []string{"claude.ai/artifact", "claude.ai/code/artifact", "#artboard", `"offset"`, `"limit"`, `"paths"`, `"exclude"`} {
 		if !strings.Contains(described, needle) {
 			t.Fatal("missing", needle)
 		}

@@ -1,0 +1,79 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Tag to build and publish (for example v0.2.0)
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref }}
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Cross-compile archives
+        env:
+          CGO_ENABLED: "0"
+          RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+        run: |
+          set -euo pipefail
+          case "$RELEASE_TAG" in
+            v*) ;;
+            *)
+              echo "release tag must match v*" >&2
+              exit 1
+              ;;
+          esac
+          mkdir -p dist
+          build_one() {
+            goos="$1"
+            goarch="$2"
+            kind="$3"
+            bin="mcp-claude-artifact"
+            if [ "$goos" = "windows" ]; then
+              bin="mcp-claude-artifact.exe"
+            fi
+            GOOS="$goos" GOARCH="$goarch" go build -trimpath -ldflags="-s -w" -o "$bin" .
+            name="mcp-claude-artifact_${RELEASE_TAG}_${goos}_${goarch}"
+            if [ "$kind" = "zip" ]; then
+              zip "dist/${name}.zip" "$bin"
+            else
+              tar -czf "dist/${name}.tar.gz" "$bin"
+            fi
+            rm -f "$bin"
+          }
+          build_one darwin arm64 tar.gz
+          build_one darwin amd64 tar.gz
+          build_one linux amd64 tar.gz
+          build_one linux arm64 tar.gz
+          build_one windows amd64 zip
+          sha256sum dist/*.tar.gz dist/*.zip | sed 's|dist/||' | sort -k2 > dist/checksums.txt
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+        run: |
+          set -euo pipefail
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" dist/* --clobber
+          else
+            gh release create "$RELEASE_TAG" dist/* --title "$RELEASE_TAG" --generate-notes
+          fi
