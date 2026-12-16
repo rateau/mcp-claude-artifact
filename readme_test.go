@@ -37,13 +37,20 @@ func TestReadmeAndConfig(t *testing.T) {
 		"never written to disk",
 		"1 MB",
 		"4 MB",
+		"16 MB",
+		"GitHub Releases",
+		"checksums.txt",
+		"offset",
+		"limit",
+		"paths",
+		"exclude",
 	} {
 		if !strings.Contains(text, needle) {
 			t.Fatal("readme missing", needle)
 		}
 	}
-	if maxTextFileBytes != 1_048_576 || maxTextTotalBytes != 4_194_304 {
-		t.Fatal(maxTextFileBytes, maxTextTotalBytes)
+	if maxTextFileBytes != 1_048_576 || maxTextTotalBytes != 4_194_304 || maxInMemoryBytes != 16*1024*1024 {
+		t.Fatal(maxTextFileBytes, maxTextTotalBytes, maxInMemoryBytes)
 	}
 	banned := regexp.MustCompile(`/Users/|sk-` + `ant-|Node\.js|npm run build|dist/index\.js`)
 	if banned.Match(readme) {
@@ -73,6 +80,51 @@ func TestReadmeAndConfig(t *testing.T) {
 	}
 	if !strings.Contains(string(windows), "${env:USERPROFILE}") || !strings.Contains(string(windows), "mcp-claude-artifact.exe") {
 		t.Fatal(string(windows))
+	}
+}
+
+func TestWorkflows(t *testing.T) {
+	ci, err := os.ReadFile(".github/workflows/ci.yml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ciText := string(ci)
+	for _, needle := range []string{
+		"branches:",
+		"main",
+		"pull_request:",
+		"go vet ./...",
+		"go test -race ./...",
+	} {
+		if !strings.Contains(ciText, needle) {
+			t.Fatal("ci missing", needle)
+		}
+	}
+
+	release, err := os.ReadFile(".github/workflows/release.yml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := string(release)
+	for _, needle := range []string{
+		`tags:`,
+		`"v*"`,
+		"workflow_dispatch:",
+		"contents: write",
+		`CGO_ENABLED: "0"`,
+		"checksums.txt",
+		"gh release create",
+		"darwin arm64",
+		"darwin amd64",
+		"linux amd64",
+		"linux arm64",
+		"windows amd64",
+		".tar.gz",
+		".zip",
+	} {
+		if !strings.Contains(text, needle) {
+			t.Fatal("release missing", needle)
+		}
 	}
 }
 

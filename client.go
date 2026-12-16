@@ -44,6 +44,7 @@ type ArtifactTextFile struct {
 }
 
 // ArtifactReadFile is the result of read_artifact_file.
+// Size is the full file. Content is the full file, or one page when offset or limit is set.
 type ArtifactReadFile struct {
 	Slug        string `json:"slug"`
 	URL         string `json:"url"`
@@ -53,6 +54,28 @@ type ArtifactReadFile struct {
 	Size        int64  `json:"size"`
 	Content     string `json:"content"`
 	SHA256      string `json:"sha256,omitempty"`
+	StartLine   *int   `json:"startLine,omitempty"`
+	EndLine     *int   `json:"endLine,omitempty"`
+	TotalLines  *int   `json:"totalLines,omitempty"`
+	HasMore     *bool  `json:"hasMore,omitempty"`
+}
+
+// FileQuery selects one published file and, optionally, a line page.
+// Paginate is set when the caller passed offset or limit.
+// Offset is a 1-based start line; 0 means the first line. Limit 0 means no line cap.
+type FileQuery struct {
+	Path     string
+	Offset   int
+	Limit    int
+	Paginate bool
+}
+
+// SourcesQuery selects which text files read_artifact_sources inlines.
+// Paths are exact paths or globs. Exclude are globs. Empty lists leave that filter off.
+type SourcesQuery struct {
+	IncludeTypeFiles bool
+	Paths            []string
+	Exclude          []string
 }
 
 // SkippedFile is a file read_artifact_sources did not inline.
@@ -61,6 +84,7 @@ type SkippedFile struct {
 	Reason      string   `json:"reason"`
 	ContentType string   `json:"contentType"`
 	Size        *float64 `json:"size,omitempty"`
+	Hint        string   `json:"hint,omitempty"`
 }
 
 // ArtifactSources is the result of read_artifact_sources.
@@ -114,21 +138,21 @@ func ListArtifactFiles(artifact string, options ClientOptions) (ArtifactListing,
 }
 
 // ReadArtifactFile returns the UTF-8 source of one published file.
-func ReadArtifactFile(artifact, path string, options ClientOptions) (ArtifactReadFile, error) {
+func ReadArtifactFile(artifact string, query FileQuery, options ClientOptions) (ArtifactReadFile, error) {
 	ref, err := ParseArtifactRef(artifact)
 	if err != nil {
 		return ArtifactReadFile{}, err
 	}
-	return newReader(ref, options).readFile(context.Background(), path)
+	return newReader(ref, options).readFile(context.Background(), query)
 }
 
 // ReadArtifactSources returns the artifact's text sources.
-func ReadArtifactSources(artifact string, includeTypeFiles bool, options ClientOptions) (ArtifactSources, error) {
+func ReadArtifactSources(artifact string, query SourcesQuery, options ClientOptions) (ArtifactSources, error) {
 	ref, err := ParseArtifactRef(artifact)
 	if err != nil {
 		return ArtifactSources{}, err
 	}
-	return newReader(ref, options).readSources(context.Background(), includeTypeFiles)
+	return newReader(ref, options).readSources(context.Background(), query)
 }
 
 type reader struct {
@@ -153,20 +177,24 @@ func (r *reader) listing(ctx context.Context) (ArtifactListing, error) {
 	return r.describe(boot), nil
 }
 
-func (r *reader) readFile(ctx context.Context, path string) (ArtifactReadFile, error) {
+func (r *reader) readFile(ctx context.Context, query FileQuery) (ArtifactReadFile, error) {
 	boot, err := r.boot(ctx)
 	if err != nil {
 		return ArtifactReadFile{}, err
 	}
-	entry, err := r.entry(boot, path)
+	entry, err := r.entry(boot, query.Path)
 	if err != nil {
 		return ArtifactReadFile{}, err
 	}
-	file, err := r.loadText(ctx, boot, entry)
+	file, page, err := r.loadText(ctx, boot, entry, pageRequest{
+		enabled: query.Paginate,
+		offset:  query.Offset,
+		limit:   query.Limit,
+	})
 	if err != nil {
 		return ArtifactReadFile{}, err
 	}
-	return ArtifactReadFile{
+	out := ArtifactReadFile{
 		Slug:        r.ref.Slug,
 		URL:         r.ref.CanonicalURL,
 		Version:     boot.version,
@@ -175,10 +203,21 @@ func (r *reader) readFile(ctx context.Context, path string) (ArtifactReadFile, e
 		Size:        file.Size,
 		Content:     file.Content,
 		SHA256:      file.SHA256,
-	}, nil
+	}
+	if page != nil {
+		out.StartLine = intPtr(page.startLine)
+		out.EndLine = intPtr(page.endLine)
+		out.TotalLines = intPtr(page.totalLines)
+		out.HasMore = boolPtr(page.hasMore)
+	}
+	return out, nil
 }
 
-func (r *reader) readSources(ctx context.Context, includeTypeFiles bool) (ArtifactSources, error) {
+func (r *reader) readSources(ctx context.Context, query SourcesQuery) (ArtifactSources, error) {
+	filter, err := newPathFilter(query.Paths, query.Exclude)
+	if err != nil {
+		return ArtifactSources{}, err
+	}
 	boot, err := r.boot(ctx)
 	if err != nil {
 		return ArtifactSources{}, err
@@ -187,7 +226,10 @@ func (r *reader) readSources(ctx context.Context, includeTypeFiles bool) (Artifa
 	skipped := make([]SkippedFile, 0)
 	var total int64
 	for _, entry := range boot.files {
-		if entry.ofType && !includeTypeFiles {
+		if !filter.allows(entry.path) {
+			continue
+		}
+		if entry.ofType && !query.IncludeTypeFiles {
 			skipped = append(skipped, skipEntry(entry, "of_type"))
 			continue
 		}
@@ -196,24 +238,34 @@ func (r *reader) readSources(ctx context.Context, includeTypeFiles bool) (Artifa
 			continue
 		}
 		if entry.size != nil && *entry.size > float64(maxTextFileBytes) {
-			skipped = append(skipped, skipEntry(entry, "too_large"))
+			item := skipEntry(entry, "too_large")
+			item.Hint = tooLargeHint(entry, "")
+			skipped = append(skipped, item)
 			continue
 		}
 		if entry.size != nil && float64(total)+*entry.size > float64(maxTextTotalBytes) {
-			skipped = append(skipped, skipEntry(entry, "too_large"))
+			item := skipEntry(entry, "too_large")
+			item.Hint = totalLimitHint()
+			skipped = append(skipped, item)
 			continue
 		}
-		file, err := r.loadText(ctx, boot, entry)
+		file, _, err := r.loadText(ctx, boot, entry, pageRequest{})
 		if err != nil {
 			var ae *ArtifactError
 			if errors.As(err, &ae) && (ae.Code == errBinary || ae.Code == errTooLarge) {
-				skipped = append(skipped, skipEntry(entry, string(ae.Code)))
+				item := skipEntry(entry, string(ae.Code))
+				if ae.Code == errTooLarge {
+					item.Hint = tooLargeHint(entry, ae.Message)
+				}
+				skipped = append(skipped, item)
 				continue
 			}
 			return ArtifactSources{}, err
 		}
 		if total+file.Size > maxTextTotalBytes {
-			skipped = append(skipped, skipEntry(entry, "too_large"))
+			item := skipEntry(entry, "too_large")
+			item.Hint = totalLimitHint()
+			skipped = append(skipped, item)
 			continue
 		}
 		total += file.Size
@@ -266,46 +318,67 @@ func (r *reader) entry(boot *bootInfo, path string) (manifestEntry, error) {
 	return manifestEntry{}, artifactError(errProtocol, fmt.Sprintf("No file %s in version %s of this artifact. Call list_artifact_files to see the paths.", dq(path), boot.version))
 }
 
-func (r *reader) loadText(ctx context.Context, boot *bootInfo, entry manifestEntry) (ArtifactTextFile, error) {
+type pageRequest struct {
+	enabled bool
+	offset  int
+	limit   int
+}
+
+func (r *reader) loadText(ctx context.Context, boot *bootInfo, entry manifestEntry, page pageRequest) (ArtifactTextFile, *textPage, error) {
 	if !isTextType(entry.contentType) {
 		sizeNote := ""
 		if entry.size != nil {
 			sizeNote = ", " + formatNumber(*entry.size) + " bytes"
 		}
-		return ArtifactTextFile{}, artifactError(errBinary, fmt.Sprintf("%s is a binary asset (%s%s). This server returns text source only and does not write the file to disk.", dq(entry.path), entry.contentType, sizeNote))
+		return ArtifactTextFile{}, nil, artifactError(errBinary, fmt.Sprintf("%s is a binary asset (%s%s). This server returns text source only and does not write the file to disk.", dq(entry.path), entry.contentType, sizeNote))
 	}
-	if entry.size != nil && *entry.size > float64(maxTextFileBytes) {
-		return ArtifactTextFile{}, artifactError(errTooLarge, fmt.Sprintf("%s is %s bytes, above the %d byte text limit for a tool response. It was not written to disk.", dq(entry.path), formatNumber(*entry.size), maxTextFileBytes))
+	if entry.size != nil && *entry.size > float64(maxInMemoryBytes) {
+		return ArtifactTextFile{}, nil, artifactError(errTooLarge, fmt.Sprintf("%s is %s bytes, above the %d byte in-memory limit. It was not read and was not written to disk.", dq(entry.path), formatNumber(*entry.size), maxInMemoryBytes))
 	}
 	body, err := r.download(ctx, boot, entry.path, false)
 	if err != nil {
-		return ArtifactTextFile{}, err
+		return ArtifactTextFile{}, nil, err
 	}
-	if int64(len(body)) > maxTextFileBytes {
-		return ArtifactTextFile{}, artifactError(errTooLarge, fmt.Sprintf("%s is %d bytes, above the %d byte text limit for a tool response. It was not written to disk.", dq(entry.path), len(body), maxTextFileBytes))
+	if int64(len(body)) > maxInMemoryBytes {
+		return ArtifactTextFile{}, nil, artifactError(errTooLarge, fmt.Sprintf("%s is larger than the %d byte in-memory limit. It was not written to disk.", dq(entry.path), maxInMemoryBytes))
 	}
 	if entry.size != nil && *entry.size != float64(len(body)) {
-		return ArtifactTextFile{}, artifactError(errProtocol, fmt.Sprintf("The bytes for %s are %d bytes but the manifest says %s. Nothing was saved.", dq(entry.path), len(body), formatNumber(*entry.size)))
+		return ArtifactTextFile{}, nil, artifactError(errProtocol, fmt.Sprintf("The bytes for %s are %d bytes but the manifest says %s. Nothing was saved.", dq(entry.path), len(body), formatNumber(*entry.size)))
 	}
 	sum := sha256.Sum256(body)
 	hash := hex.EncodeToString(sum[:])
 	if entry.sha256 != "" && entry.sha256 != hash {
-		return ArtifactTextFile{}, artifactError(errProtocol, fmt.Sprintf("The bytes for %s do not match the published sha256. Nothing was saved.", dq(entry.path)))
+		return ArtifactTextFile{}, nil, artifactError(errProtocol, fmt.Sprintf("The bytes for %s do not match the published sha256. Nothing was saved.", dq(entry.path)))
 	}
 	content, ok := decodeUTF8(body)
 	if !ok {
-		return ArtifactTextFile{}, artifactError(errBinary, fmt.Sprintf("%s is not valid UTF-8 (%s). This server returns text source only and does not write the file to disk.", dq(entry.path), entry.contentType))
+		return ArtifactTextFile{}, nil, artifactError(errBinary, fmt.Sprintf("%s is not valid UTF-8 (%s). This server returns text source only and does not write the file to disk.", dq(entry.path), entry.contentType))
 	}
 	file := ArtifactTextFile{
 		Path:        entry.path,
 		ContentType: entry.contentType,
 		Size:        int64(len(body)),
-		Content:     content,
 	}
 	if entry.sha256 != "" {
 		file.SHA256 = entry.sha256
 	}
-	return file, nil
+	if page.enabled {
+		offset := page.offset
+		if offset == 0 {
+			offset = 1
+		}
+		paged, err := paginateText(entry.path, content, offset, page.limit)
+		if err != nil {
+			return ArtifactTextFile{}, nil, err
+		}
+		file.Content = paged.content
+		return file, &paged, nil
+	}
+	if int64(len(body)) > maxTextFileBytes {
+		return ArtifactTextFile{}, nil, artifactError(errTooLarge, responseLimitMessage(entry.path, content))
+	}
+	file.Content = content
+	return file, nil, nil
 }
 
 func (r *reader) download(ctx context.Context, boot *bootInfo, path string, refreshed bool) ([]byte, error) {
@@ -323,7 +396,7 @@ func (r *reader) download(ctx context.Context, boot *bootInfo, path string, refr
 		if err != nil {
 			return nil, artifactError(errProtocol, fmt.Sprintf("Reading %s failed with HTTP 0. Nothing was saved.", dq(path)))
 		}
-		status, body, err := r.fetchBytes(ctx, sourceURL)
+		status, body, err := r.readContent(ctx, sourceURL, path)
 		if err != nil {
 			return nil, err
 		}
@@ -355,7 +428,7 @@ func (r *reader) download(ctx context.Context, boot *bootInfo, path string, refr
 	if err != nil {
 		return nil, artifactError(errProtocol, fmt.Sprintf("Reading %s failed with HTTP 0. Nothing was saved.", dq(path)))
 	}
-	status, body, err := r.fetchBytes(ctx, servedURL)
+	status, body, err := r.readContent(ctx, servedURL, path)
 	if err != nil {
 		return nil, err
 	}
@@ -500,6 +573,9 @@ func (r *reader) filesFromHost(ctx context.Context, version, assetToken string) 
 		return nil, artifactError(errProtocol, "The artifact file list is unavailable (HTTP 0). Nothing was saved.")
 	}
 	status, body, err := r.fetchBytes(ctx, endpoint)
+	if errors.Is(err, errOverMemory) {
+		return nil, artifactError(errTooLarge, fmt.Sprintf("The artifact file list is larger than the %d byte in-memory limit. Nothing was saved.", maxInMemoryBytes))
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -581,14 +657,25 @@ func (r *reader) fetchBytes(ctx context.Context, endpoint *url.URL) (int, []byte
 		_, _ = io.Copy(io.Discard, resp.Body)
 		return resp.StatusCode, nil, nil
 	}
-	body, err := io.ReadAll(resp.Body)
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxInMemoryBytes+1))
 	if err != nil {
 		return 0, nil, r.contentNetwork(err)
+	}
+	if int64(len(body)) > maxInMemoryBytes {
+		return 0, nil, errOverMemory
 	}
 	if body == nil {
 		body = []byte{}
 	}
 	return resp.StatusCode, body, nil
+}
+
+func (r *reader) readContent(ctx context.Context, endpoint *url.URL, path string) (int, []byte, error) {
+	status, body, err := r.fetchBytes(ctx, endpoint)
+	if errors.Is(err, errOverMemory) {
+		return 0, nil, artifactError(errTooLarge, fmt.Sprintf("%s is larger than the %d byte in-memory limit. It was not written to disk.", dq(path), maxInMemoryBytes))
+	}
+	return status, body, err
 }
 
 func (r *reader) apiNetwork(err error) *ArtifactError {
@@ -741,6 +828,34 @@ func skipEntry(entry manifestEntry, reason string) SkippedFile {
 	}
 	return skipped
 }
+
+func tooLargeHint(entry manifestEntry, message string) string {
+	overMemory := strings.Contains(message, "in-memory") || (entry.size != nil && *entry.size > float64(maxInMemoryBytes))
+	if overMemory {
+		return fmt.Sprintf("Above the %d byte in-memory limit, so read_artifact_file cannot page through it.", maxInMemoryBytes)
+	}
+	return "Call read_artifact_file for this path with offset and limit. offset is the 1-based start line and limit is the maximum number of lines to return."
+}
+
+func totalLimitHint() string {
+	return "The combined text would pass the response limit. Pass paths or exclude to select fewer files, or call read_artifact_file for this path. A file above the single-response limit needs offset and limit."
+}
+
+func responseLimitMessage(path, content string) string {
+	lines := countLines(content)
+	unit := "lines"
+	if lines == 1 {
+		unit = "line"
+	}
+	return fmt.Sprintf("%s is %d bytes (%d %s), above the %d byte limit for a single tool response. Call read_artifact_file again with offset and limit. offset is the 1-based start line and limit is the maximum number of lines to return, for example offset 1 and limit 400. It was not written to disk.", dq(path), len(content), lines, unit, maxTextFileBytes)
+}
+
+func intPtr(n int) *int { return &n }
+
+func boolPtr(b bool) *bool { return &b }
+
+// errOverMemory is returned by fetchBytes when a body will not fit in memory.
+var errOverMemory = errors.New("response exceeds in-memory limit")
 
 func parseAPIJSON(text string) (any, error) {
 	dec := json.NewDecoder(strings.NewReader(text))

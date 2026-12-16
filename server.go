@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"regexp"
+	"strings"
 )
 
 type serverOptions struct {
@@ -166,6 +167,26 @@ func toolDefinitions() []toolDesc {
 		Type:        "boolean",
 		Description: "When true, also return text files that belong to the artifact type (the editor shell). Default false.",
 	}
+	offset := schemaProperty{
+		Type:        "integer",
+		Minimum:     &one,
+		Description: "1-based line to start at. Defaults to 1. Pass offset or limit to page a file that is too large for one response.",
+	}
+	limit := schemaProperty{
+		Type:        "integer",
+		Minimum:     &one,
+		Description: "Maximum number of lines to return, starting at offset. A page stays within the single-response byte limit.",
+	}
+	paths := schemaProperty{
+		Type:        "array",
+		Description: "Exact paths or glob patterns to include, for example project/canvas.json, project/*.dc.html, or **/*.css. Omit to consider every file.",
+		Items:       &schemaProperty{Type: "string", MinLength: &one},
+	}
+	exclude := schemaProperty{
+		Type:        "array",
+		Description: "Glob patterns to leave out, for example **/*.png or vendor/**. Applied after paths.",
+		Items:       &schemaProperty{Type: "string", MinLength: &one},
+	}
 	return []toolDesc{
 		{
 			Name:        "list_artifact_files",
@@ -176,22 +197,34 @@ func toolDefinitions() []toolDesc {
 		{
 			Name:        "read_artifact_file",
 			Title:       "Read one Claude artifact file",
-			Description: fmt.Sprintf("Return the UTF-8 source of one file in a Claude artifact, inside this tool response. Use a path from list_artifact_files, such as project/canvas.json or project/Main.dc.html. Text files above %d bytes are refused. Binary assets (images, fonts, video, PDF) are refused and are not written to disk.", maxTextFileBytes),
-			InputSchema: objectSchema(map[string]schemaProperty{"artifact": artifact, "path": path}, []string{"artifact", "path"}),
+			Description: fmt.Sprintf("Return the UTF-8 source of one file in a Claude artifact, inside this tool response. Use a path from list_artifact_files, such as project/canvas.json or project/Main.dc.html. A file larger than %d bytes is not returned whole: call again with offset (1-based start line) and limit (maximum lines). Each response stays within %d bytes. Files up to %d bytes are read in memory so the full sha256 can be checked, and are never written to disk. Binary assets (images, fonts, video, PDF) are refused and are not written to disk.", maxTextFileBytes, maxTextFileBytes, maxInMemoryBytes),
+			InputSchema: objectSchema(map[string]schemaProperty{
+				"artifact": artifact,
+				"path":     path,
+				"offset":   offset,
+				"limit":    limit,
+			}, []string{"artifact", "path"}),
 		},
 		{
 			Name:        "read_artifact_sources",
 			Title:       "Read Claude artifact text sources",
-			Description: fmt.Sprintf("Return the text source of the artifact's own files in this tool response. For a Design artifact that is project/canvas.json plus the project/*.dc.html artboards. Type-owned editor files such as index.html are omitted unless includeTypeFiles is true. Binary assets are listed under skipped and are not inlined. At most %d bytes per file and %d bytes in total. Use this when the user pastes a Claude artifact link and asks for the design source or to implement the design in the current repository. This tool does not modify the repository. Implementing the design is a later edit in the project, using the source returned here.", maxTextFileBytes, maxTextTotalBytes),
-			InputSchema: objectSchema(map[string]schemaProperty{"artifact": artifact, "includeTypeFiles": include}, []string{"artifact"}),
+			Description: fmt.Sprintf("Return the text source of the artifact's own files in this tool response. For a Design artifact that is project/canvas.json plus the project/*.dc.html artboards. Type-owned editor files such as index.html are omitted unless includeTypeFiles is true. Pass paths (exact paths or globs) and exclude (globs) to fetch only the files you need. Binary assets are listed under skipped and are not inlined. At most %d bytes per file and %d bytes in total. A skipped file with reason too_large can be read with read_artifact_file using offset and limit. Use this when the user pastes a Claude artifact link and asks for the design source or to implement the design in the current repository. This tool does not modify the repository. Implementing the design is a later edit in the project, using the source returned here.", maxTextFileBytes, maxTextTotalBytes),
+			InputSchema: objectSchema(map[string]schemaProperty{
+				"artifact":         artifact,
+				"includeTypeFiles": include,
+				"paths":            paths,
+				"exclude":          exclude,
+			}, []string{"artifact"}),
 		},
 	}
 }
 
 type schemaProperty struct {
-	Type        string `json:"type"`
-	MinLength   *int   `json:"minLength,omitempty"`
-	Description string `json:"description,omitempty"`
+	Type        string          `json:"type"`
+	MinLength   *int            `json:"minLength,omitempty"`
+	Minimum     *int            `json:"minimum,omitempty"`
+	Description string          `json:"description,omitempty"`
+	Items       *schemaProperty `json:"items,omitempty"`
 }
 
 type objectSchemaDoc struct {
@@ -250,12 +283,29 @@ func callTool(params json.RawMessage, opts serverOptions) toolResult {
 		if !ok || !pathOK {
 			return errorResult("Invalid arguments: artifact and path must be non-empty strings.")
 		}
+		query := FileQuery{Path: path}
+		offset, offsetSet, offsetErr := optionalPositiveInt(args, "offset")
+		if offsetErr != "" {
+			return errorResult(offsetErr)
+		}
+		limit, limitSet, limitErr := optionalPositiveInt(args, "limit")
+		if limitErr != "" {
+			return errorResult(limitErr)
+		}
+		if offsetSet {
+			query.Offset = offset
+			query.Paginate = true
+		}
+		if limitSet {
+			query.Limit = limit
+			query.Paginate = true
+		}
 		client, authErr := openClient(opts)
 		if authErr != nil {
 			text, _ := toolPayload(nil, authErr)
 			return errorResult(text)
 		}
-		value, err = ReadArtifactFile(artifact, path, client)
+		value, err = ReadArtifactFile(artifact, query, client)
 	case "read_artifact_sources":
 		artifact, ok := requireArgString(args, "artifact")
 		if !ok {
@@ -265,12 +315,28 @@ func callTool(params json.RawMessage, opts serverOptions) toolResult {
 		if includeErr != "" {
 			return errorResult(includeErr)
 		}
+		paths, pathsErr := optionalStringList(args, "paths")
+		if pathsErr != "" {
+			return errorResult(pathsErr)
+		}
+		exclude, excludeErr := optionalStringList(args, "exclude")
+		if excludeErr != "" {
+			return errorResult(excludeErr)
+		}
+		if _, filterErr := newPathFilter(paths, exclude); filterErr != nil {
+			text, _ := toolPayload(nil, filterErr)
+			return errorResult(text)
+		}
 		client, authErr := openClient(opts)
 		if authErr != nil {
 			text, _ := toolPayload(nil, authErr)
 			return errorResult(text)
 		}
-		value, err = ReadArtifactSources(artifact, include, client)
+		value, err = ReadArtifactSources(artifact, SourcesQuery{
+			IncludeTypeFiles: include,
+			Paths:            paths,
+			Exclude:          exclude,
+		}, client)
 	default:
 		return errorResult(fmt.Sprintf("Unknown tool %s.", dq(call.Name)))
 	}
@@ -314,6 +380,67 @@ func requireArgString(args map[string]any, key string) (string, bool) {
 		return "", false
 	}
 	return value, true
+}
+
+func optionalPositiveInt(args map[string]any, key string) (int, bool, string) {
+	value, ok := args[key]
+	if !ok || value == nil {
+		return 0, false, ""
+	}
+	n, ok := positiveInt(value)
+	if !ok {
+		return 0, false, fmt.Sprintf("Invalid arguments: %s must be a positive integer.", key)
+	}
+	return n, true, ""
+}
+
+func positiveInt(value any) (int, bool) {
+	const maxArg = 20_000_000
+	switch n := value.(type) {
+	case json.Number:
+		i, err := n.Int64()
+		if err != nil || i < 1 || i > maxArg {
+			return 0, false
+		}
+		return int(i), true
+	case float64:
+		if n != float64(int64(n)) || n < 1 || n > maxArg {
+			return 0, false
+		}
+		return int(n), true
+	case int:
+		if n < 1 || n > maxArg {
+			return 0, false
+		}
+		return n, true
+	case int64:
+		if n < 1 || n > maxArg {
+			return 0, false
+		}
+		return int(n), true
+	default:
+		return 0, false
+	}
+}
+
+func optionalStringList(args map[string]any, key string) ([]string, string) {
+	value, ok := args[key]
+	if !ok || value == nil {
+		return nil, ""
+	}
+	items, ok := value.([]any)
+	if !ok {
+		return nil, fmt.Sprintf("Invalid arguments: %s must be an array of strings.", key)
+	}
+	out := make([]string, 0, len(items))
+	for _, item := range items {
+		text, ok := item.(string)
+		if !ok || strings.TrimSpace(text) == "" {
+			return nil, fmt.Sprintf("Invalid arguments: %s must be an array of non-empty strings.", key)
+		}
+		out = append(out, text)
+	}
+	return out, ""
 }
 
 func optionalBool(args map[string]any, key string) (bool, string) {

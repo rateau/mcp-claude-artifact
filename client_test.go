@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"strings"
@@ -169,7 +170,7 @@ func TestBothURLForms(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := ReadArtifactFile("https://claude.ai/code/artifact/"+clientUUID+"#artboard-home", "project/canvas.json", ClientOptions{
+	if _, err := ReadArtifactFile("https://claude.ai/code/artifact/"+clientUUID+"#artboard-home", FileQuery{Path: "project/canvas.json"}, ClientOptions{
 		Token: clientOAuth, HTTP: mock.http,
 	}); err != nil {
 		t.Fatal(err)
@@ -237,7 +238,7 @@ func TestBothURLForms(t *testing.T) {
 
 func TestReadSourcesSkipsBinaryAndTypeFiles(t *testing.T) {
 	mock := installMock(t, mockOptions{})
-	sources, err := ReadArtifactSources("https://claude.ai/artifact/"+clientShort+"#artboard-1", false, ClientOptions{
+	sources, err := ReadArtifactSources("https://claude.ai/artifact/"+clientShort+"#artboard-1", SourcesQuery{}, ClientOptions{
 		Token: clientOAuth, HTTP: mock.http,
 	})
 	if err != nil {
@@ -273,7 +274,7 @@ func TestReadSourcesSkipsBinaryAndTypeFiles(t *testing.T) {
 
 func TestBinaryFileIsRefusedWithoutDownload(t *testing.T) {
 	mock := installMock(t, mockOptions{})
-	_, err := ReadArtifactFile("https://claude.ai/code/artifact/"+clientUUID, "project/logo.png", ClientOptions{
+	_, err := ReadArtifactFile("https://claude.ai/code/artifact/"+clientUUID, FileQuery{Path: "project/logo.png"}, ClientOptions{
 		Token: clientOAuth, HTTP: mock.http,
 	})
 	mustArtifactCode(t, err, errBinary)
@@ -321,7 +322,7 @@ func TestSHA256Mismatch(t *testing.T) {
 		canvas := designFiles()["project/canvas.json"].body
 		return jsonResponse(200, strings.Replace(canvas, "Onboarding", "Onboardinx", 1)), nil
 	})
-	_, err := ReadArtifactFile(clientUUID, "project/canvas.json", ClientOptions{Token: clientOAuth, HTTP: mock.http})
+	_, err := ReadArtifactFile(clientUUID, FileQuery{Path: "project/canvas.json"}, ClientOptions{Token: clientOAuth, HTTP: mock.http})
 	mustArtifactCode(t, err, errProtocol)
 	if !strings.Contains(err.Error(), "sha256") || strings.Contains(err.Error(), clientAsset) {
 		t.Fatal(err)
@@ -350,7 +351,7 @@ func TestMissingFilesLoadFromHost(t *testing.T) {
 
 func TestServedIndexHTMLStripsRuntime(t *testing.T) {
 	mock := installMock(t, mockOptions{srcStatus: 404})
-	file, err := ReadArtifactFile(clientUUID, "index.html", ClientOptions{Token: clientOAuth, HTTP: mock.http})
+	file, err := ReadArtifactFile(clientUUID, FileQuery{Path: "index.html"}, ClientOptions{Token: clientOAuth, HTTP: mock.http})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -361,7 +362,7 @@ func TestServedIndexHTMLStripsRuntime(t *testing.T) {
 
 func TestPathOutsideManifest(t *testing.T) {
 	mock := installMock(t, mockOptions{})
-	_, err := ReadArtifactFile(clientUUID, "../secrets.env", ClientOptions{Token: clientOAuth, HTTP: mock.http})
+	_, err := ReadArtifactFile(clientUUID, FileQuery{Path: "../secrets.env"}, ClientOptions{Token: clientOAuth, HTTP: mock.http})
 	mustArtifactCode(t, err, errProtocol)
 }
 
@@ -460,10 +461,16 @@ func TestNetworkErrorRedactsSecrets(t *testing.T) {
 func TestIncludeTypeFilesAndLimits(t *testing.T) {
 	small := "ok"
 	oversized := strings.Repeat("x", int(maxTextFileBytes)+1)
+	allowHuge := false
+	hugeDownloads := 0
 	client := testHTTP(func(req *http.Request) (*http.Response, error) {
 		if req.URL.Hostname() != "api.anthropic.com" {
 			if strings.Contains(req.URL.Path, "huge.txt") {
-				t.Fatal("oversized file was downloaded")
+				if !allowHuge {
+					t.Fatal("oversized file was downloaded during a bulk read")
+				}
+				hugeDownloads++
+				return jsonResponse(200, oversized), nil
 			}
 			return jsonResponse(200, small), nil
 		}
@@ -479,7 +486,7 @@ func TestIncludeTypeFilesAndLimits(t *testing.T) {
 			},
 		})), nil
 	})
-	sources, err := ReadArtifactSources(clientUUID, false, ClientOptions{Token: clientOAuth, HTTP: client})
+	sources, err := ReadArtifactSources(clientUUID, SourcesQuery{}, ClientOptions{Token: clientOAuth, HTTP: client})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -489,7 +496,10 @@ func TestIncludeTypeFilesAndLimits(t *testing.T) {
 	if reason(sources, "index.html") != "of_type" || reason(sources, "huge.txt") != "too_large" {
 		t.Fatal(sources.Skipped)
 	}
-	withType, err := ReadArtifactSources(clientUUID, true, ClientOptions{Token: clientOAuth, HTTP: client})
+	if hint := skipHint(sources, "huge.txt"); !strings.Contains(hint, "read_artifact_file") || !strings.Contains(hint, "offset") || !strings.Contains(hint, "limit") {
+		t.Fatal(hint)
+	}
+	withType, err := ReadArtifactSources(clientUUID, SourcesQuery{IncludeTypeFiles: true}, ClientOptions{Token: clientOAuth, HTTP: client})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -502,10 +512,17 @@ func TestIncludeTypeFilesAndLimits(t *testing.T) {
 	if !sawShell {
 		t.Fatal(withType.Files)
 	}
-	_, err = ReadArtifactFile(clientUUID, "huge.txt", ClientOptions{Token: clientOAuth, HTTP: client})
+	allowHuge = true
+	_, err = ReadArtifactFile(clientUUID, FileQuery{Path: "huge.txt"}, ClientOptions{Token: clientOAuth, HTTP: client})
 	mustArtifactCode(t, err, errTooLarge)
-	if !strings.Contains(err.Error(), "not written to disk") {
+	if !strings.Contains(err.Error(), "not written to disk") || !strings.Contains(err.Error(), "offset") || !strings.Contains(err.Error(), "limit") || !strings.Contains(err.Error(), "1 line") {
 		t.Fatal(err)
+	}
+	if !strings.Contains(err.Error(), fmt.Sprintf("%d bytes", len(oversized))) {
+		t.Fatal(err)
+	}
+	if hugeDownloads != 1 {
+		t.Fatalf("huge downloads %d", hugeDownloads)
 	}
 }
 
@@ -533,14 +550,14 @@ func TestTotalTextLimit(t *testing.T) {
 			"ver": clientVersion, "assetToken": clientAsset, "mode": "owner", "fileCount": 5, "files": files,
 		})), nil
 	})
-	sources, err := ReadArtifactSources(clientUUID, false, ClientOptions{Token: clientOAuth, HTTP: client})
+	sources, err := ReadArtifactSources(clientUUID, SourcesQuery{}, ClientOptions{Token: clientOAuth, HTTP: client})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if len(sources.Files) != 4 {
 		t.Fatalf("got %d files", len(sources.Files))
 	}
-	if len(sources.Skipped) != 1 || sources.Skipped[0].Reason != "too_large" {
+	if len(sources.Skipped) != 1 || sources.Skipped[0].Reason != "too_large" || !strings.Contains(sources.Skipped[0].Hint, "read_artifact_file") || !strings.Contains(sources.Skipped[0].Hint, "offset") || !strings.Contains(sources.Skipped[0].Hint, "paths") {
 		t.Fatal(sources.Skipped)
 	}
 }
@@ -549,6 +566,15 @@ func reason(sources ArtifactSources, path string) string {
 	for _, file := range sources.Skipped {
 		if file.Path == path {
 			return file.Reason
+		}
+	}
+	return ""
+}
+
+func skipHint(sources ArtifactSources, path string) string {
+	for _, file := range sources.Skipped {
+		if file.Path == path {
+			return file.Hint
 		}
 	}
 	return ""
