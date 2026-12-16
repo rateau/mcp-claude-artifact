@@ -1,0 +1,9 @@
+{
+  "mcpServers": {
+    "claude-artifact": {
+      "type": "stdio",
+      "command": "node",
+      "args": ["${env:USERPROFILE}/.cursor/tools/claude-artifact-mcp/dist/index.js"]
+    }
+  }
+}
