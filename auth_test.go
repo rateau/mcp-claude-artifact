@@ -144,7 +144,7 @@ func TestMissingLogin(t *testing.T) {
 		Platform:     "linux",
 	})
 	mustArtifactCode(t, err, errAuth)
-	if !strings.Contains(err.Error(), "claude /login") || !strings.Contains(err.Error(), "ANTHROPIC_API_KEY") || !strings.Contains(err.Error(), "cookies") {
+	if !strings.Contains(err.Error(), "mcp-claude-artifact login") || !strings.Contains(err.Error(), "claude auth login") || !strings.Contains(err.Error(), "ANTHROPIC_API_KEY") || !strings.Contains(err.Error(), "cookies") {
 		t.Fatal(err)
 	}
 	if strings.Contains(err.Error(), "rejected-api-key") {

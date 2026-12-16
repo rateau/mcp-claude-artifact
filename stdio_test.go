@@ -251,7 +251,7 @@ func TestStdioMissingLoginDoesNotCallAPI(t *testing.T) {
 	result := session.tool(t, "read_artifact_sources", map[string]any{
 		"artifact": "https://claude.ai/artifact/" + clientShort + "#artboard-1",
 	})
-	if !result.isError || !strings.Contains(result.text, "No Claude login found") || !strings.Contains(result.text, "claude /login") || !strings.Contains(result.text, "ANTHROPIC_API_KEY") {
+	if !result.isError || !strings.Contains(result.text, "No Claude login found") || !strings.Contains(result.text, "mcp-claude-artifact login") || !strings.Contains(result.text, "claude auth login") || !strings.Contains(result.text, "ANTHROPIC_API_KEY") {
 		t.Fatal(result.text)
 	}
 	if calls != 0 {
@@ -312,7 +312,7 @@ func TestStdioBinaryHandshake(t *testing.T) {
 		"params": map[string]any{"name": "read_artifact_sources", "arguments": map[string]any{"artifact": "https://claude.ai/artifact/" + clientShort}},
 	})
 	loginLine := readLine(t, reader)
-	if !strings.Contains(loginLine, "No Claude login found") || !strings.Contains(loginLine, "ANTHROPIC_API_KEY") {
+	if !strings.Contains(loginLine, "No Claude login found") || !strings.Contains(loginLine, "mcp-claude-artifact login") || !strings.Contains(loginLine, "ANTHROPIC_API_KEY") {
 		t.Fatal(loginLine, stderr.String())
 	}
 	entries, err := os.ReadDir(scratch)

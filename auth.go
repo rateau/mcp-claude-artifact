@@ -20,10 +20,12 @@ import (
 	"time"
 )
 
-// Reads the Claude Code login of the developer running Cursor.
+// Reads a Claude login for the developer running Cursor.
+// Order: CLAUDE_CODE_OAUTH_TOKEN, credentials saved by `mcp-claude-artifact login`,
+// then the Claude Code credential store (macOS Keychain, then .credentials.json).
 // An expired access token is renewed with the refresh token stored beside it
-// and written back to that same Claude Code credential store.
-// Nothing is written under the project or the system temp directory.
+// and written back to that same store.
+// Nothing under the project directory is used for credentials.
 // CLAUDE_CODE_OAUTH_TOKEN is used as-is: a setup token has no refresh token.
 
 const keychainService = "Claude Code-credentials"
@@ -46,6 +48,9 @@ type LoadOptions struct {
 	Now *int64
 	// Home overrides the user profile directory.
 	Home string
+	// ConfigHome overrides os.UserConfigDir() for mcp-claude-artifact/credentials.json.
+	// Empty uses os.UserConfigDir().
+	ConfigHome string
 	// ReadKeychain, when non-nil, replaces the macOS Keychain read.
 	ReadKeychain func() (string, error)
 	// WriteKeychain, when non-nil, replaces the macOS Keychain update.
@@ -443,7 +448,7 @@ func persist(login storedLogin, options LoadOptions) error {
 		return errors.New("missing credentials document")
 	}
 	jsonText := login.root.stringify() + "\n"
-	if login.source == "file" {
+	if login.source == "file" || login.source == "app" {
 		if login.filePath == "" {
 			return errors.New("missing credentials path")
 		}
@@ -480,12 +485,12 @@ func replaceCredentialsFile(file, jsonText string) error {
 }
 
 func reread(login storedLogin, options LoadOptions) (storedLogin, bool) {
-	if login.source == "file" && login.filePath != "" {
+	if (login.source == "file" || login.source == "app") && login.filePath != "" {
 		text, err := os.ReadFile(login.filePath)
 		if err != nil {
 			return storedLogin{}, false
 		}
-		parsed, err := parseStored(string(text), "file", login.filePath, login.cacheKey, "", false)
+		parsed, err := parseStored(string(text), login.source, login.filePath, login.cacheKey, "", false)
 		if err != nil {
 			return storedLogin{}, false
 		}
@@ -522,6 +527,11 @@ func reread(login storedLogin, options LoadOptions) (storedLogin, bool) {
 func readLogin(options LoadOptions) (storedLogin, error) {
 	if fromEnv := strings.TrimSpace(options.getenv("CLAUDE_CODE_OAUTH_TOKEN")); fromEnv != "" {
 		return storedLogin{accessToken: fromEnv, source: "env", cacheKey: "env"}, nil
+	}
+	if login, ok, err := readAppCredentials(options); err != nil {
+		return storedLogin{}, err
+	} else if ok {
+		return login, nil
 	}
 	directory := options.configDir()
 	filePath := filepath.Join(directory, ".credentials.json")
@@ -608,23 +618,17 @@ func missingLogin(filePath, platform string) *ArtifactError {
 	default:
 		where = fmt.Sprintf("On Linux the file is %s.", filePath)
 	}
-	return artifactError(errAuth, "No Claude login found. Run `claude /login` on this machine, then try again. This server uses that claude.ai OAuth login. ANTHROPIC_API_KEY is a different credential and is not accepted. Browser cookies are not read. "+where)
+	return artifactError(errAuth, "No Claude login found. Run `mcp-claude-artifact login` or `claude auth login` on this machine, then try again. This server uses that claude.ai OAuth login. ANTHROPIC_API_KEY is a different credential and is not accepted. Browser cookies are not read. "+where)
 }
 
 func parseStored(text, source, filePath, cacheKey, keychainAccount string, hasKeychainAccount bool) (storedLogin, error) {
 	root, err := parseJSONDoc(text)
 	if err != nil {
-		if source == "keychain" {
-			return storedLogin{}, artifactError(errAuth, "The macOS Keychain entry for Claude Code is not valid JSON. Run `claude /login`.")
-		}
-		return storedLogin{}, artifactError(errAuth, "The Claude credentials file is not valid JSON. Run `claude /login`.")
+		return storedLogin{}, credentialsProblem(source, "json")
 	}
 	found := findAccessToken(root)
 	if found == nil {
-		if source == "keychain" {
-			return storedLogin{}, artifactError(errAuth, "The macOS Keychain entry for Claude Code has no access token. Run `claude /login`.")
-		}
-		return storedLogin{}, artifactError(errAuth, "The Claude credentials file has no access token. Run `claude /login`.")
+		return storedLogin{}, credentialsProblem(source, "token")
 	}
 	if cacheKey == "" {
 		if filePath != "" {
@@ -660,6 +664,26 @@ func parseStored(text, source, filePath, cacheKey, keychainAccount string, hasKe
 		login.filePath = filePath
 	}
 	return login, nil
+}
+
+func credentialsProblem(source, problem string) *ArtifactError {
+	switch source {
+	case "keychain":
+		if problem == "json" {
+			return artifactError(errAuth, "The macOS Keychain entry for Claude Code is not valid JSON. Run `claude /login`.")
+		}
+		return artifactError(errAuth, "The macOS Keychain entry for Claude Code has no access token. Run `claude /login`.")
+	case "app":
+		if problem == "json" {
+			return artifactError(errAuth, "The mcp-claude-artifact credentials file is not valid JSON. Run `mcp-claude-artifact login`.")
+		}
+		return artifactError(errAuth, "The mcp-claude-artifact credentials file has no access token. Run `mcp-claude-artifact login`.")
+	default:
+		if problem == "json" {
+			return artifactError(errAuth, "The Claude credentials file is not valid JSON. Run `claude /login`.")
+		}
+		return artifactError(errAuth, "The Claude credentials file has no access token. Run `claude /login`.")
+	}
 }
 
 type foundToken struct {
