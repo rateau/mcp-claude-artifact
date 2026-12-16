@@ -2,8 +2,7 @@
   "mcpServers": {
     "claude-artifact": {
       "type": "stdio",
-      "command": "node",
-      "args": ["${workspaceFolder}${/}dist${/}index.js"]
+      "command": "${workspaceFolder}/mcp-claude-artifact"
     }
   }
 }
