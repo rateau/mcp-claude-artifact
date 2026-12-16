@@ -28,6 +28,7 @@ func TestReadmeAndConfig(t *testing.T) {
 		".credentials.json",
 		"ANTHROPIC_API_KEY",
 		"claude auth login",
+		"mcp-claude-artifact login",
 		"go install github.com/rateau/mcp-claude-artifact@latest",
 		"go build -o mcp-claude-artifact .",
 		".cursor/mcp.json",

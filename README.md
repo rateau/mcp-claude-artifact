@@ -1,11 +1,6 @@
 # mcp-claude-artifact
 
-Stdio MCP server for reading Claude Artifact source files directly in Cursor. Text sources are returned in the tool response and nothing is written to `/tmp` or disk.
-
-## Prerequisites
-
-- Go 1.22 or later
-- A Claude Code OAuth login (`claude auth login`). The server reads `CLAUDE_CODE_OAUTH_TOKEN`, the macOS Keychain item `Claude Code-credentials`, or `~/.claude/.credentials.json` (`%USERPROFILE%\.claude\.credentials.json` on Windows). `ANTHROPIC_API_KEY` is not used.
+Stdio MCP server for reading Claude Artifact source files directly in Cursor. Text sources are returned in the tool response and are never written to disk or `/tmp`.
 
 ## Install
 
@@ -21,9 +16,19 @@ cd mcp-claude-artifact
 go build -o mcp-claude-artifact .
 ```
 
+## Sign in
+
+```bash
+mcp-claude-artifact login
+```
+
+A browser opens for Claude OAuth. Credentials are stored for this tool only. An existing `claude auth login` is picked up automatically as well (`CLAUDE_CODE_OAUTH_TOKEN`, the macOS Keychain item `Claude Code-credentials`, or `~/.claude/.credentials.json`, `%USERPROFILE%\.claude\.credentials.json` on Windows). `ANTHROPIC_API_KEY` is not used.
+
+`mcp-claude-artifact status` shows which login is in use. `mcp-claude-artifact logout` removes only this tool's saved credentials.
+
 ## Cursor
 
-Add this to `~/.cursor/mcp.json` or `.cursor/mcp.json`:
+Add the binary to `~/.cursor/mcp.json` or `.cursor/mcp.json`:
 
 ```json
 {
@@ -35,7 +40,7 @@ Add this to `~/.cursor/mcp.json` or `.cursor/mcp.json`:
 }
 ```
 
-`go install` places the binary in `$(go env GOPATH)/bin`. That directory must be on `PATH`, or set `command` to the binary's full path. See `examples/cursor-user-mcp.json` and `examples/cursor-user-mcp.windows.json`.
+With no arguments the binary is the stdio MCP server. `go install` places it in `$(go env GOPATH)/bin`, which must be on `PATH`, or set `command` to the full path. See `examples/cursor-user-mcp.json` and `examples/cursor-user-mcp.windows.json`.
 
 ## Tools
 
